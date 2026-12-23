@@ -1,0 +1,55 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /businesses/{uid} {
+      function isOwner() {
+        return request.auth != null && request.auth.uid == uid;
+      }
+      function metaPath() {
+        return /databases/$(database)/documents/businesses/$(uid)/meta/main;
+      }
+      // Every record must be saved together with a step of the commit counter.
+      function inCommit() {
+        return request.resource.data.rev == getAfter(metaPath()).data.rev
+          && (!exists(metaPath()) || get(metaPath()).data.rev < getAfter(metaPath()).data.rev);
+      }
+      function importing() {
+        return exists(metaPath()) && get(metaPath()).data.get('importing', false) == true;
+      }
+
+      match /meta/main {
+        allow read: if isOwner();
+        allow create: if isOwner() && request.resource.data.rev == 1;
+        // A restore can only begin in an empty account, never over existing books.
+        allow update: if isOwner()
+          && request.resource.data.rev == resource.data.rev + 1
+          && (request.resource.data.get('importing', false) == false || resource.data.get('importing', false) == true);
+      }
+
+      // Transactions and the audit trail can be added, never changed or deleted.
+      match /entries/{id} {
+        allow read: if isOwner();
+        allow create: if isOwner() && inCommit()
+          && request.resource.data.totalDebit is int
+          && request.resource.data.totalDebit == request.resource.data.totalCredit
+          && request.resource.data.lines.size() >= 2;
+        allow update: if isOwner() && inCommit() && importing();
+      }
+      match /audit/{id} {
+        allow read: if isOwner();
+        allow create: if isOwner() && inCommit();
+        allow update: if isOwner() && inCommit() && importing();
+      }
+
+      // Other records can be edited. Nothing can be deleted.
+      match /{name}/{id} {
+        allow read: if isOwner() && isRecord(name);
+        allow create, update: if isOwner() && isRecord(name) && inCommit();
+        function isRecord(collection) {
+          return collection in ['settings', 'accounts', 'bikes', 'customers', 'bookings', 'loans', 'attachments', 'reconciliations'];
+        }
+      }
+    }
+  }
+}
